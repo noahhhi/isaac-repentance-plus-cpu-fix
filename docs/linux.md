@@ -1,35 +1,30 @@
 # Linux / Steam Deck
 
-The standalone Bash script requires Bash and standard GNU utilities (coreutils, sed, grep, find and procps). It does not require Python, sudo, or disabling SteamOS read-only protection. The target is the Windows `isaac-ng.exe` run through Proton, not the native Linux executable. Close Isaac first and use Steam Deck Desktop Mode / Konsole.
+Use the [one-line commands](../README.md#linux--steam-deck) in Bash. On Steam Deck, launch Konsole in Desktop Mode. The scripts work in the user account that owns the Steam library. Leave SteamOS read-only protection enabled.
 
-Install the 1.9.7.17 CPU patch:
+## Local install
 
-```bash
-p=$(mktemp) && curl -fL --retry 3 https://raw.githubusercontent.com/noahhhi/isaac-repentance-plus-cpu-fix/main/steam-deck/isaac-cpu-fix.sh -o "$p" && bash "$p" install
-```
-
-Uninstall the CPU patch:
+Extract the repository ZIP. From the extracted folder, run:
 
 ```bash
-p=$(mktemp) && curl -fL --retry 3 https://raw.githubusercontent.com/noahhhi/isaac-repentance-plus-cpu-fix/main/steam-deck/isaac-cpu-fix.sh -o "$p" && bash "$p" uninstall
+bash steam-deck/isaac-cpu-fix.sh status
+bash steam-deck/isaac-cpu-fix.sh install
 ```
 
-Downgrade to 1.9.7.15.J374:
+The script looks for the Windows build that Steam runs through Proton. It uses Bash 4+, GNU coreutils, sed, grep, find and procps. A standalone script also uses curl for the two mod files. Keeping the adjacent `isaac-room-cache` directory in the ZIP lets you install offline.
+
+## Picking a library
+
+Automatic detection checks the default Steam data directories, Flatpak and the libraries in `steamapps/libraryfolders.vdf`. If more than one installation is registered, open **Steam → Isaac → Manage → Browse local files** and pass the full path as the second argument:
 
 ```bash
-p=$(mktemp) && curl -fL --retry 3 https://raw.githubusercontent.com/noahhhi/isaac-repentance-plus-cpu-fix/main/steam-deck/isaac-cpu-fix.sh -o "$p" && bash "$p" downgrade
+bash steam-deck/isaac-cpu-fix.sh status '/run/media/deck/My SD/steamapps/common/The Binding of Isaac Rebirth/isaac-ng.exe'
 ```
 
-The downgrade requires the Steam desktop client already running and signed in to an account with access to the depot. It requests official app `250900`, depot `3353471`, manifest `4926516310915821720`, waits for a fresh download-complete log entry, checks the old EXE SHA-256, copies the depot over the installation and verifies every copied file. It does not back up saves, delete extra installation files, disable Steam updates, or change Proton settings. Steam's Verify integrity or subsequent updates may restore the newest version. `uninstall` removes the CPU patch; it does not undo a downgrade. Use Steam Verify integrity to return to the current official version.
+Use `ISAAC_EXE` to keep the same executable across commands, or `STEAM_ROOT` to choose the Steam data directory. On a slow connection, `DOWNLOAD_TIMEOUT=3600` allows an hour for a downgrade.
 
-Auto-detection covers the standard Steam/Steam Deck paths, Flatpak Steam data and additional libraries in `libraryfolders.vdf`. For an explicit path:
+## Removing the mod or rolling back
 
-```bash
-bash "$p" status '/run/media/deck/My SD/steamapps/common/The Binding of Isaac Rebirth/isaac-ng.exe'
-```
+Use `uninstall` to remove Room Cache or revert the 1.9.7.17 CPU patch. A rollback keeps existing mods, so use `uninstall` first if you want to play 1.9.7.15 without Room Cache. The `downgrade` command uses your signed-in Steam client. See [technical notes](technical-notes.md) for the depot and file checks.
 
-`ISAAC_EXE` overrides executable detection; `STEAM_ROOT` selects the Steam client data directory. `DOWNLOAD_TIMEOUT=3600` increases the default 1800-second download timeout. The script refuses to patch an unknown executable, even when the patch-site bytes match: originals require the full known SHA-256; patched files must restore to that same hash before they are recognized. An EXE backup is created when installing the patch.
-
-Validation: `bash -n steam-deck/isaac-cpu-fix.sh` and `bash tests/test-linux.sh`. The test optionally accepts an original 1.9.7.17 EXE path and tests only a temporary copy. Synthetic PE fixtures test round trips, idempotence and tamper rejection; mocked Steam completion tests downgrade copying and mod preservation.
-
-On 2026-10-05 the script was also tested on a physical Steam Deck via SSH: automatic version detection, running-game refusal, and an original EXE temporary-copy apply/revert cycle passed. The real signed-in Steam client completed the requested old depot download; its files were copied to a temporary target and every file hash verified. The temporary-target test bypassed only the running-game guard because the installed game was in use. No installed game files or saves were modified. Gameplay/performance was not retested. This found and fixed Linux Steam logging a depot path with backslash separators.
+[Verification record](verification.md)

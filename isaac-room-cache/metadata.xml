@@ -1,0 +1,6 @@
+<metadata>
+    <name>Isaac Room Cache</name>
+    <directory>isaac-room-cache</directory>
+    <description>Keeps common room textures ready between doors on the current floor.</description>
+    <version>0.3.0</version>
+</metadata>

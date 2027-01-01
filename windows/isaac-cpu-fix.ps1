@@ -9,6 +9,17 @@ param(
 $ErrorActionPreference='Stop'
 $script:OriginalHash='3bdfc8bae0dc7e334b76009d0ad45dfbb16ee5f00c06ffbc3a0094e34d44616b'
 $script:OldHash='f1c4a0e7448b8a05b653dd4535614a368fe0fcb24394cce3d4d587f10fd2c888'
+$script:RoomBuilds=@{
+    'b45abb39fe9a48eaeb975bc85f44c578c623ed0d555365cf76e4237254e6387e'='1.9.7.22.J527'
+    'cf5d7c4c5b34ec97ed3ab590c6965ac78533f098899a3818d0121476b1645068'='1.9.7.21.J522'
+    'c8337b957b7805aee1eac0c49cc7a8ea7ba2e195c7f84a0ab41051406df9426a'='1.9.7.20.J514'
+    '024ed7300fbed8b65afa1fdd1e36f20b446ede65dcdda0c8375d0423aa9f078d'='1.9.7.19.J511'
+}
+$script:RoomFiles=[ordered]@{
+    'main.lua'='ed8c27942c2a502eff7fa81a94b43c6d74690c5c7f5920b4ac20bb2ea3af65a3'
+    'metadata.xml'='af69da3e2591494f02e4c2c4c974bc55b6b71b2d3bc8f1e35f9f4e8dcb353f95'
+}
+$script:RoomSource='https://raw.githubusercontent.com/noahhhi/isaac-repentance-plus-cpu-fix/v0.3.0/isaac-room-cache'
 $script:OriginalBranch=[byte[]](0xe9,0xd3,0,0,0)
 $script:OriginalCave=[byte[]](@(0xcc)*20)
 $script:PatchedBranch=[byte[]](0xe9,0x99,0x15,0,0)
@@ -18,6 +29,14 @@ function Get-BytesHash([byte[]]$Data) {
     $sha=[Security.Cryptography.SHA256]::Create()
     try { return ([BitConverter]::ToString($sha.ComputeHash($Data))).Replace('-','').ToLowerInvariant() }
     finally { $sha.Dispose() }
+}
+function Get-IsaacFileHash([string]$Path) {
+    $stream=[IO.File]::OpenRead($Path)
+    try {
+        $sha=[Security.Cryptography.SHA256]::Create()
+        try { return ([BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-','').ToLowerInvariant() }
+        finally { $sha.Dispose() }
+    } finally { $stream.Dispose() }
 }
 function Get-PatchOffsets([byte[]]$Data) {
     if ($Data.Length -lt 64 -or $Data[0] -ne 0x4d -or $Data[1] -ne 0x5a) { throw 'Invalid MZ header.' }
@@ -55,6 +74,7 @@ function Test-Bytes([byte[]]$Data,[int]$Offset,[byte[]]$Expected) {
 }
 function Get-PatchState([byte[]]$Data) {
     $hash=Get-BytesHash $Data
+    if ($script:RoomBuilds.ContainsKey($hash)) { return $script:RoomBuilds[$hash] }
     if ($hash -eq $script:OldHash) { return '1.9.7.15 (no CPU patch needed)' }
     $o=@(Get-PatchOffsets $Data)
     if ($hash -eq $script:OriginalHash -and (Test-Bytes $Data $o[0] $script:OriginalBranch) -and (Test-Bytes $Data $o[1] $script:OriginalCave)) { return 'original' }
@@ -104,11 +124,11 @@ function Set-CpuPatch([string]$Path,[bool]$Apply) {
     $state=Get-PatchState $data
     $wanted=if ($Apply) { 'patched' } else { 'original' }
     if ($state -eq $wanted) { return "Already $wanted" }
-    if ($state -notin @('original','patched')) { throw "Unsupported executable: $state. Only exact 1.9.7.17 is patchable." }
+    if ($state -notin @('original','patched')) { throw "The native CPU patch requires 1.9.7.17.J460. Detected: $state." }
     if ($Apply) {
         $backup=$Path+'.cpu-fix-backup-'+$script:OriginalHash.Substring(0,12)
         if (Test-Path -LiteralPath $backup) {
-            if ((Get-FileHash -LiteralPath $backup -Algorithm SHA256).Hash -ne $script:OriginalHash) { throw 'Existing backup has an unexpected hash.' }
+            if ((Get-IsaacFileHash $backup) -ne $script:OriginalHash) { throw 'Existing backup has an unexpected hash.' }
         } else { [IO.File]::Copy($Path,$backup,$false) }
     }
     $o=@(Get-PatchOffsets $data)
@@ -125,6 +145,76 @@ function Set-CpuPatch([string]$Path,[bool]$Apply) {
     if ((Get-BytesHash ([IO.File]::ReadAllBytes($Path))) -ne (Get-BytesHash $data)) { throw 'Post-write verification failed.' }
     return "CPU patch: $wanted"
 }
+function Get-RoomCacheState([string]$Path) {
+    $mods=Join-Path (Split-Path -Parent $Path) 'mods'
+    $dir=Join-Path $mods 'isaac-room-cache'
+    foreach ($folder in @($mods,$dir)) {
+        if (-not (Test-Path -LiteralPath $folder)) { return 'absent' }
+        $item=Get-Item -LiteralPath $folder -Force
+        if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return 'conflict' }
+    }
+    foreach ($name in $script:RoomFiles.Keys) {
+        $file=Join-Path $dir $name
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return 'conflict' }
+        if ((Get-Item -LiteralPath $file -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { return 'conflict' }
+        if ((Get-IsaacFileHash $file) -ne $script:RoomFiles[$name]) { return 'conflict' }
+    }
+    if (Test-Path -LiteralPath (Join-Path $dir 'disable.it')) { return 'disabled' }
+    return 'installed'
+}
+
+function Get-RoomCachePayload([string]$Name,[string]$Destination) {
+    # A checkout or unpacked release works offline. Single-file installs fetch
+    # the same two files from the release tag and verify both before activation.
+    $local=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\isaac-room-cache\$Name"))
+    if (Test-Path -LiteralPath $local -PathType Leaf) {
+        [IO.File]::Copy($local,$Destination,$false)
+    } else {
+        & curl.exe -fsSL --retry 3 --max-time 90 "$script:RoomSource/$Name" -o $Destination
+        if ($LASTEXITCODE -ne 0) { throw "Could not download $Name. Retry or use the repository ZIP." }
+    }
+}
+
+function Set-RoomCache([string]$Path,[bool]$Install) {
+    Assert-GameClosed
+    $mods=Join-Path (Split-Path -Parent $Path) 'mods'
+    $dir=Join-Path $mods 'isaac-room-cache'
+    $state=Get-RoomCacheState $Path
+    if ($state -eq 'conflict') { throw "Unexpected files or link at $dir. Check the folder manually." }
+    if (-not $Install) {
+        if ($state -eq 'absent') { return 'Isaac Room Cache is already uninstalled.' }
+        foreach ($name in $script:RoomFiles.Keys) { [IO.File]::Delete((Join-Path $dir $name)) }
+        $flag=Join-Path $dir 'disable.it'
+        if ((Test-Path -LiteralPath $flag -PathType Leaf) -and (Get-Item -Force -LiteralPath $flag).Length -eq 0) {
+            [IO.File]::Delete($flag)
+        }
+        if (-not (Get-ChildItem -LiteralPath $dir -Force)) { [IO.Directory]::Delete($dir) }
+        return 'Isaac Room Cache uninstalled.'
+    }
+    if ($state -eq 'installed') { return 'Isaac Room Cache already installed.' }
+    if ($state -eq 'disabled') { return 'Isaac Room Cache installed but disabled. Enable it in Mods.' }
+    [void][IO.Directory]::CreateDirectory($mods)
+    $stage=Join-Path $mods ('.isaac-room-cache-'+[Guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($stage)
+    try {
+        foreach ($name in $script:RoomFiles.Keys) {
+            $file=Join-Path $stage $name
+            Get-RoomCachePayload $name $file
+            if ((Get-IsaacFileHash $file) -ne $script:RoomFiles[$name]) {
+                throw "Unexpected SHA-256 for $name. Installation cancelled."
+            }
+        }
+        Assert-GameClosed
+        [IO.Directory]::Move($stage,$dir)
+    } finally {
+        if ([IO.Directory]::Exists($stage)) {
+            foreach ($name in $script:RoomFiles.Keys) { [IO.File]::Delete((Join-Path $stage $name)) }
+            [IO.Directory]::Delete($stage)
+        }
+    }
+    return 'Installed Isaac Room Cache. Enable it in Mods and start or continue a run.'
+}
+
 function Invoke-IsaacDowngrade([string]$Path,[string]$SteamRoot,[int]$Timeout) {
     Assert-GameClosed
     if (-not (Get-Process -Name steam -ErrorAction SilentlyContinue)) { throw 'Open Steam and sign in to the account that owns Isaac first.' }
@@ -155,7 +245,7 @@ function Invoke-IsaacDowngrade([string]$Path,[string]$SteamRoot,[int]$Timeout) {
     $depot=(Get-Item -LiteralPath $depot).FullName.TrimEnd('\')
     $game=Split-Path -Parent $Path
     if ($depot -eq $game) { throw 'Download directory must differ from game directory.' }
-    if ((Get-FileHash -LiteralPath (Join-Path $depot 'isaac-ng.exe') -Algorithm SHA256).Hash -ne $script:OldHash) { throw 'Downloaded EXE does not match 1.9.7.15.J374.' }
+    if ((Get-IsaacFileHash (Join-Path $depot 'isaac-ng.exe')) -ne $script:OldHash) { throw 'Downloaded EXE does not match 1.9.7.15.J374.' }
     Assert-GameClosed
     & robocopy.exe $depot $game /E /COPY:DAT /DCOPY:DAT /R:2 /W:1 /NFL /NDL /NP
     if ($LASTEXITCODE -gt 7) { throw "Copy failed ($LASTEXITCODE). Some files may be replaced; resolve the error and rerun." }
@@ -163,20 +253,50 @@ function Invoke-IsaacDowngrade([string]$Path,[string]$SteamRoot,[int]$Timeout) {
     $global:LASTEXITCODE=0
     foreach ($file in Get-ChildItem -LiteralPath $depot -File -Recurse) {
         $relative=$file.FullName.Substring($depot.Length+1)
-        if ((Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath (Join-Path $game $relative) -Algorithm SHA256).Hash) { throw "Verification failed: $relative" }
+        if ((Get-IsaacFileHash $file.FullName) -ne (Get-IsaacFileHash (Join-Path $game $relative))) { throw "Verification failed: $relative" }
     }
     Write-Host 'Installed and verified 1.9.7.15.J374. Saves and mods preserved; no save backup made.'
     Write-Host 'Steam updates or Verify integrity can restore the newest version. Updates are not disabled.'
 }
-if ($MyInvocation.InvocationName -ne '.') {
-    try {
-        $root=if ($SteamPath -or $Command -eq 'downgrade') { Find-Steam $SteamPath } else { '' }
-        $path=Find-Isaac $IsaacExe $root
-        switch ($Command) {
-            { $_ -in 'apply','install' } { Set-CpuPatch $path $true }
-            { $_ -in 'revert','uninstall' } { Set-CpuPatch $path $false }
-            'downgrade' { Invoke-IsaacDowngrade $path $root $TimeoutSeconds }
-            'status' { [pscustomobject]@{ Path=$path; State=Get-PatchState ([IO.File]::ReadAllBytes($path)); SHA256=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash } }
+function Invoke-IsaacAction([string]$Action,[string]$Path) {
+    $hash=Get-IsaacFileHash $Path
+    $roomBuild=$script:RoomBuilds[$hash]
+    $cache=Get-RoomCacheState $Path
+    if ($Action -eq 'status') {
+        $state=if ($roomBuild) { "$roomBuild (native worker wait)" }
+               elseif ($hash -eq $script:OldHash) { '1.9.7.15.J374' }
+               else {
+                   try { $legacy=Get-PatchState ([IO.File]::ReadAllBytes($Path)) } catch { $legacy='unsupported' }
+                   if ($legacy -in 'original','patched') { "1.9.7.17.J460 ($legacy)" } else { 'unsupported' }
+               }
+        return [pscustomobject]@{Path=$Path; State=$state; RoomCache=$cache; SHA256=$hash}
+    }
+    $install=$Action -in 'apply','install'
+    if (!$install -and $cache -in 'installed','disabled') {
+        Set-RoomCache $Path $false
+        if (!$roomBuild -and $hash -ne $script:OldHash) {
+            $legacy=try { Get-PatchState ([IO.File]::ReadAllBytes($Path)) } catch { 'unsupported' }
+            if ($legacy -eq 'patched') { Set-CpuPatch $Path $false }
         }
-    } catch { Write-Error $_; exit 1 }
+        return
+    }
+    if ($roomBuild) {
+        Write-Host "Repentance+ $roomBuild"
+        Set-RoomCache $Path $install
+    } elseif ($hash -eq $script:OldHash) {
+        return 'Repentance+ 1.9.7.15.J374 already has the rollback build. No CPU patch needed.'
+    } else {
+        Set-CpuPatch $Path $install
+    }
+}
+
+if ($MyInvocation.InvocationName -ne '.') {
+    $root=if ($SteamPath -or $Command -eq 'downgrade') { Find-Steam $SteamPath } else { '' }
+    $path=Find-Isaac $IsaacExe $root
+    if ($Command -eq 'downgrade') {
+        Invoke-IsaacDowngrade $path $root $TimeoutSeconds
+    } else {
+        if ($Command -eq 'status') { Invoke-IsaacAction $Command $path | Format-List }
+        else { Invoke-IsaacAction $Command $path }
+    }
 }

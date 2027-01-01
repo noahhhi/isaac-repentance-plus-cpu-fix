@@ -5,6 +5,17 @@ set -euo pipefail
 ORIGINAL_HASH=3bdfc8bae0dc7e334b76009d0ad45dfbb16ee5f00c06ffbc3a0094e34d44616b
 OLD_HASH=f1c4a0e7448b8a05b653dd4535614a368fe0fcb24394cce3d4d587f10fd2c888
 MANIFEST=4926516310915821720
+ROOM_SOURCE=https://raw.githubusercontent.com/noahhhi/isaac-repentance-plus-cpu-fix/v0.3.0/isaac-room-cache
+declare -A ROOM_BUILDS=(
+    [b45abb39fe9a48eaeb975bc85f44c578c623ed0d555365cf76e4237254e6387e]=1.9.7.22.J527
+    [cf5d7c4c5b34ec97ed3ab590c6965ac78533f098899a3818d0121476b1645068]=1.9.7.21.J522
+    [c8337b957b7805aee1eac0c49cc7a8ea7ba2e195c7f84a0ab41051406df9426a]=1.9.7.20.J514
+    [024ed7300fbed8b65afa1fdd1e36f20b446ede65dcdda0c8375d0423aa9f078d]=1.9.7.19.J511
+)
+declare -A ROOM_FILES=(
+    [main.lua]=ed8c27942c2a502eff7fa81a94b43c6d74690c5c7f5920b4ac20bb2ea3af65a3
+    [metadata.xml]=af69da3e2591494f02e4c2c4c974bc55b6b71b2d3bc8f1e35f9f4e8dcb353f95
+)
 fail() { printf 'Error: %s\n' "$*" >&2; return 1; }
 hash_file() { sha256sum -- "$1" | cut -d ' ' -f 1; }
 hex_at() { od -An -v -tx1 -j "$2" -N "$3" -- "$1" | tr -d ' \n'; }
@@ -58,7 +69,8 @@ patch_state() (
     local file=$1 hash offsets branch cave temp=''
     trap '[[ -z $temp ]] || rm -f -- "$temp"' EXIT
     hash=$(hash_file "$file")
-    if [[ $hash == "$OLD_HASH" ]]; then printf '1.9.7.15\n'; return; fi
+    if [[ $hash == "$OLD_HASH" ]]; then printf '1.9.7.15.J374\n'; return; fi
+    if [[ -n "${ROOM_BUILDS[$hash]:-}" ]]; then printf '%s\n' "${ROOM_BUILDS[$hash]}"; return; fi
     offsets=$(patch_offsets "$file" 2>/dev/null) || { printf 'unsupported\n'; return; }
     read -r branch cave <<< "${offsets//$'\n'/ }"
     if [[ $hash == "$ORIGINAL_HASH" && $(hex_at "$file" "$branch" 5) == e9d3000000 && $(hex_at "$file" "$cave" 20) == cccccccccccccccccccccccccccccccccccccccc ]]; then
@@ -69,7 +81,11 @@ patch_state() (
     else printf 'unsupported\n'; fi
 )
 game_closed() {
-    if pgrep -ix 'isaac-ng.exe' >/dev/null || pgrep -ix 'isaac-ng' >/dev/null; then fail 'Close Isaac before changing files'; return 1; fi
+    # Separate short patterns keep procps within Linux's 15-character comm limit.
+    if pgrep -ix 'isaac-ng\.exe' >/dev/null || pgrep -ix 'isaac-ng' >/dev/null; then
+        fail 'Close Isaac before changing files'
+        return 1
+    fi
 }
 set_patch() (
     local file=$1 wanted=$2 state backup temp='' expected
@@ -77,7 +93,7 @@ set_patch() (
     game_closed || return 1
     state=$(patch_state "$file")
     [[ $state != "$wanted" ]] || { printf 'Already %s\n' "$wanted"; return; }
-    [[ $state == original || $state == patched ]] || { fail "Unsupported executable ($state); only exact 1.9.7.17 is patchable"; return 1; }
+    [[ $state == original || $state == patched ]] || { fail "The native CPU patch requires 1.9.7.17.J460. Detected: $state"; return 1; }
     if [[ $wanted == patched ]]; then
         backup="$file.cpu-fix-backup-${ORIGINAL_HASH:0:12}"
         if [[ -e $backup ]]; then
@@ -91,6 +107,67 @@ set_patch() (
     [[ $(hash_file "$file") == "$expected" ]] || { fail 'Post-write verification failed'; return 1; }
     printf 'CPU patch: %s\n' "$wanted"
 )
+room_cache_state() {
+    local mods=$1/mods dir=$1/mods/isaac-room-cache name
+    if [[ -L $mods || -L $dir || ( -e $mods && ! -d $mods ) ]]; then
+        printf 'conflict\n'
+    elif [[ ! -e $dir ]]; then
+        printf 'absent\n'
+    else
+        for name in main.lua metadata.xml; do
+            if [[ -L $dir/$name || ! -f $dir/$name || $(hash_file "$dir/$name") != "${ROOM_FILES[$name]}" ]]; then
+                printf 'conflict\n'
+                return
+            fi
+        done
+        if [[ -e $dir/disable.it ]]; then printf 'disabled\n'; else printf 'installed\n'; fi
+    fi
+}
+
+get_room_file() {
+    local name=$1 dest=$2 source_dir
+    source_dir=$(dirname -- "${BASH_SOURCE[0]}")/../isaac-room-cache
+    if [[ -f $source_dir/$name ]]; then
+        cp -- "$source_dir/$name" "$dest"
+    else
+        curl -fsSL --retry 3 --max-time 90 "$ROOM_SOURCE/$name" -o "$dest"
+    fi
+}
+
+set_room_cache() (
+    local game=$1 mode=$2 dir=$1/mods/isaac-room-cache state name stage=''
+    game_closed || return 1
+    state=$(room_cache_state "$game") || return 1
+    if [[ $state == conflict ]]; then fail "Unexpected files or link at $dir. Check the folder manually."; return 1; fi
+    if [[ $mode == uninstall ]]; then
+        if [[ $state == absent ]]; then printf 'Isaac Room Cache is already uninstalled.\n'; return; fi
+        rm -- "$dir/main.lua" "$dir/metadata.xml" || return 1
+        if [[ -f $dir/disable.it && ! -s $dir/disable.it && ! -L $dir/disable.it ]]; then rm -- "$dir/disable.it"; fi
+        rmdir --ignore-fail-on-non-empty -- "$dir" || return 1
+        printf 'Isaac Room Cache uninstalled.\n'
+        return
+    fi
+    case $state in
+        installed) printf 'Isaac Room Cache already installed.\n'; return;;
+        disabled) printf 'Isaac Room Cache installed but disabled. Enable it in Mods.\n'; return;;
+    esac
+    mkdir -p -- "$game/mods" || return 1
+    stage=$(mktemp -d "$game/mods/.isaac-room-cache.XXXXXXXX") || return 1
+    trap 'if [[ -n $stage && -d $stage ]]; then rm -f -- "$stage/main.lua" "$stage/metadata.xml"; rmdir -- "$stage"; fi' EXIT
+    for name in main.lua metadata.xml; do
+        get_room_file "$name" "$stage/$name" || return 1
+        if [[ $(hash_file "$stage/$name") != "${ROOM_FILES[$name]}" ]]; then
+            fail "Unexpected SHA-256 for $name. Installation cancelled."
+            return 1
+        fi
+    done
+    game_closed || return 1
+    mv -Tn -- "$stage" "$dir" || return 1
+    if [[ -d $stage ]]; then fail 'Another installation appeared. Retry.'; return 1; fi
+    stage=''
+    printf 'Installed Isaac Room Cache. Enable it in Mods and start or continue a run.\n'
+)
+
 find_steam() {
     local root
     for root in "${STEAM_ROOT:-}" "$HOME/.local/share/Steam" "$HOME/.steam/steam" "$HOME/.var/app/com.valvesoftware.Steam/data/Steam"; do
@@ -103,16 +180,27 @@ find_isaac() {
     if [[ -n $explicit ]]; then [[ -f $explicit ]] || { fail 'EXE path not found'; return 1; }; realpath -- "$explicit"; return; fi
     if [[ -f ./isaac-ng.exe ]]; then realpath ./isaac-ng.exe; return; fi
     root=$(find_steam) || return 1
-    local -a matches=() libraries=("$root")
+    local -a libraries=("$root")
+    local -A matches=() installed=()
     if [[ -f $root/steamapps/libraryfolders.vdf ]]; then
         while IFS= read -r library; do [[ $library == "$root" ]] || libraries+=("$library"); done < <(sed -n 's/^[[:space:]]*"path"[[:space:]]*"\([^"]*\)".*/\1/p' "$root/steamapps/libraryfolders.vdf")
     fi
     for library in "${libraries[@]}"; do
         candidate="$library/steamapps/common/The Binding of Isaac Rebirth/isaac-ng.exe"
-        [[ ! -f $candidate ]] || matches+=("$candidate")
+        [[ -f $candidate ]] || continue
+        candidate=$(realpath -- "$candidate") || return 1
+        matches["$candidate"]=1
+        if [[ -f $library/steamapps/appmanifest_250900.acf ]]; then installed["$candidate"]=1; fi
     done
-    [[ ${#matches[@]} == 1 ]] || { fail 'Could not identify one Isaac installation; pass the EXE path'; return 1; }
-    realpath -- "${matches[0]}"
+    # Steam often lists a second path to the same library via ~/.steam/steam.
+    if (( ${#installed[@]} == 1 )); then
+        printf '%s\n' "${!installed[@]}"
+    elif (( ${#installed[@]} == 0 && ${#matches[@]} == 1 )); then
+        printf '%s\n' "${!matches[@]}"
+    else
+        fail 'Could not identify one Isaac installation; pass the EXE path'
+        return 1
+    fi
 }
 downgrade() {
     local file=$1 root log offset length deadline text depot='' game item relative
@@ -155,17 +243,36 @@ downgrade() {
     printf 'Installed and verified 1.9.7.15.J374. Use Proton to run this Windows build.\nSteam updates/Verify integrity can restore the latest version.\n'
 }
 main() {
-    local command=${1:-status} file dependency
+    local command=${1:-status} file dependency game state cache
     [[ $# -le 2 ]] || { fail 'Usage: bash isaac-cpu-fix.sh {status|install|uninstall|downgrade} [isaac-ng.exe]'; return 1; }
     case "$command" in status|install|apply|uninstall|revert|downgrade) ;; *) fail 'Unknown command'; return 1;; esac
     for dependency in od dd sha256sum stat mktemp cp mv realpath pgrep sed grep find tail cut tr; do command -v "$dependency" >/dev/null || { fail "Required command: $dependency"; return 1; }; done
     [[ ${DOWNLOAD_TIMEOUT:-1800} =~ ^[1-9][0-9]{0,4}$ ]] || { fail 'DOWNLOAD_TIMEOUT must be 1-99999 seconds'; return 1; }
     file=$(find_isaac "${2:-}") || return 1
-    case "$command" in
-        install|apply) set_patch "$file" patched;;
-        uninstall|revert) set_patch "$file" original;;
-        downgrade) downgrade "$file";;
-        status) printf 'Path: %s\nState: %s\nSHA256: %s\n' "$file" "$(patch_state "$file")" "$(hash_file "$file")";;
+    if [[ $command == downgrade ]]; then downgrade "$file"; return; fi
+    game=$(dirname -- "$file")
+    cache=$(room_cache_state "$game")
+    state=$(patch_state "$file")
+    if [[ $command == status ]]; then
+        case $state in
+            original|patched) state="1.9.7.17.J460 ($state)";;
+        esac
+        printf 'Path: %s\nState: %s\nRoomCache: %s\nSHA256: %s\n' "$file" "$state" "$cache" "$(hash_file "$file")"
+        return
+    fi
+    if [[ $command == apply ]]; then command=install; fi
+    if [[ $command == revert ]]; then command=uninstall; fi
+    if [[ $command == uninstall && ( $cache == installed || $cache == disabled ) ]]; then
+        set_room_cache "$game" uninstall || return 1
+        if [[ $state == patched ]]; then set_patch "$file" original; fi
+        return
+    fi
+    case $state in
+        1.9.7.15.J374) printf 'Repentance+ 1.9.7.15.J374 already has the rollback build. No CPU patch needed.\n';;
+        1.9.7.*) printf 'Repentance+ %s\n' "$state"; set_room_cache "$game" "$command";;
+        original|patched)
+            if [[ $command == install ]]; then set_patch "$file" patched; else set_patch "$file" original; fi;;
+        *) fail 'Unsupported executable. Check the version with status.';;
     esac
 }
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi
